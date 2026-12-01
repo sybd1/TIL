@@ -1,4 +1,4 @@
-## [2026-11-23] Python Basic
+## [2026-12-01] LangGraph
 
 ### 오늘 배운 핵심 개념 (What I Learned)
 
