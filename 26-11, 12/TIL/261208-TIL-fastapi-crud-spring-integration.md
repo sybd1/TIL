@@ -1,6 +1,14 @@
 ## [2026-12-08] FastAPI 요청 Body·응답·에러, PUT/PATCH, Spring ↔ FastAPI 연동
 
 ### 오늘 배운 핵심 개념 (What I Learned)
+#### FastAPI 요청 흐름
+```text
+요청 → Uvicorn → FastAPI → 등록된 함수 실행
+응답 ← Uvicorn ← FastAPI ← 함수의 반환값 (dict/객체 → JSON)
+```
+- Uvicorn: 포트를 열고 HTTP 요청을 받는 **서버**
+- FastAPI: 경로 연결, 입력 검증, 응답 변환을 담당하는 **앱**
+
 #### 요청 Body (03)
 - 함수 인자의 타입이 **Pydantic 모델**이면 FastAPI는 그 값을 **요청 본문(JSON)** 에서 읽는다. (Spring의 `@RequestBody`)
 - 한 함수에 Path, Body, Query를 함께 받을 수 있다.
@@ -11,6 +19,9 @@
     - `min_length`, `max_length`: 문자열 길이
     - `gt=0`: 0 초과, `ge=0`: 0 이상
     - `str | None = None`: 보내지 않아도 되는 선택 필드
+        - `|`: "또는". 타입은 `str` 또는 `None` (None 허용)
+        - `= None`: 기본값. 안 보내면 None이 들어가므로 **선택 필드**가 된다.
+        - `= None`이 없으면 None을 보낼 수는 있지만 **반드시 보내야 하는 필수 필드**다.
 
 | 파라미터 종류 | FastAPI가 판단하는 기준 | Spring |
 |---|---|---|
@@ -33,8 +44,8 @@
 | | PUT | PATCH |
 |---|---|---|
 | 의미 | 자원 **전체 교체** | 자원 **일부만 수정** |
-| 요청 모델 | `TaskReplace`: 모든 필드가 필수 | `TaskUpdate`: 모든 필드가 선택 (`None` 기본값) |
-| 안 보낸 필드 | 보낼 수 없음 (422) | 기존 값 유지 |
+| 요청 모델 | `TaskReplace`: title·priority·completed 필수, description 선택 | `TaskUpdate`: 모든 필드가 선택 (`None` 기본값) |
+| 안 보낸 필드 | 필수 필드면 422, 선택 필드(description)면 **None으로 바뀜** | 기존 값 유지 |
 | 핵심 코드 | `TaskResponse(id=task_id, **request.model_dump())` | `task.model_copy(update=request.model_dump(exclude_unset=True))` |
 
 - `**request.model_dump()`: 객체를 dict로 바꾼 뒤 `**`로 펼쳐서 키워드 인자로 넘긴다.
@@ -54,6 +65,7 @@
     - `file: Annotated[UploadFile, File()]`: 업로드 파일
     - `description: Annotated[str, Form(min_length=1, max_length=100)]`: 같이 보내는 텍스트 칸
 - `async def` + `await file.read(...)`: 파일 읽기는 기다리는 작업이라 비동기로 처리한다.
+- `UPLOAD_DIR.mkdir(exist_ok=True)`: 폴더를 만든다. `exist_ok=True`면 이미 있어도 에러 없이 넘어간다.
 - 저장 구조: 실제 파일(`{uuid}.txt`)과 정보 파일(`{uuid}.json`)을 **한 쌍**으로 저장한다.
     - 원래 파일명 대신 **uuid로 저장** → 같은 이름의 파일이 서로 덮어쓰지 않고, 이상한 파일명으로 인한 문제를 막는다.
     - 정보 JSON은 DB 대신 쓰는 간단한 저장소이다. 실무에서는 이 정보는 DB에, 파일은 S3 같은 저장소에 둔다.
@@ -144,13 +156,36 @@ def replace_task(task_id: int, request: TaskReplace):
 def update_task(task_id: int, request: TaskUpdate):
     task = find_task(task_id)
     changed = request.model_dump(exclude_unset=True)   # 보낸 필드만
+    for field in ("title", "priority", "completed"):   # 직접 보낸 null 막기
+        if field in changed and changed[field] is None:
+            raise HTTPException(status_code=422, detail=f"{field}에는 null을 보낼 수 없습니다!")
     updated = task.model_copy(update=changed)          # 그 필드만 덮어쓰기
     tasks[task_id] = updated
     return updated
+
+
+# 4) 파일 목록: .json 정보 파일만 읽어 FileInfo 리스트로 반환
+@app.get("/api/v1/files", response_model=list[FileInfo])
+def list_files():
+    files = []
+    for filename in sorted(os.listdir(UPLOAD_DIR)):
+        if filename.endswith(".json"):
+            path = UPLOAD_DIR / filename
+            files.append(FileInfo.model_validate_json(path.read_text(encoding="utf-8")))
+    return files                                       # for 바깥
+```
+
+```powershell
+# FastAPI (12_ai-agent 폴더에서)
+python -m uvicorn 12_fastapi.06_spring_integration.fastapi.main:app --reload --port 8002
+
+# Spring
+Set-Location .\12_fastapi\06_spring_integration\spring_app\
+.\gradlew.bat bootRun
 ```
 
 ```java
-// 4) Spring에서 FastAPI 호출
+// 5) Spring에서 FastAPI 호출
 public FileInfo[] listFiles() {
     return restClient.get()
             .uri("/api/v1/files")
@@ -167,6 +202,8 @@ public record FileInfo(
 ```
 
 ### 문제 해결 및 에러 (Troubleshooting / 헷갈린 점)
+- **파일이 2개인데 목록에 1개만 나옴** → `return files`가 `for` 안쪽에 들어가 첫 반복에서 함수가 끝났다. `for`와 같은 들여쓰기로 옮겨서 해결.
+- **PUT에서 필드를 빼고 보냈더니 null이 됨** → PUT은 전체 교체라서 선택 필드(description)는 기본값 None으로 바뀐다. 필수 필드(title 등)를 빼면 null이 아니라 422가 난다.
 - **PATCH에서 `model_dump()`만 쓰면 안 된다.** 안 보낸 필드가 None으로 채워져 기존 값을 지운다. 반드시 `exclude_unset=True`를 쓴다.
 - **`response_model`이 없으면 dict 전체가 응답으로 나간다.** 비밀번호 같은 값은 반환 dict에서 빼거나 응답 모델로 걸러야 한다.
 - **Spring의 RestClient 예외 구분**
@@ -176,7 +213,7 @@ public record FileInfo(
 - **Python ↔ Java JSON 이름 불일치**: `@JsonAlias`가 없으면 `originalName`이 null로 들어온다. 에러가 나지 않아서 놓치기 쉽다.
 - 포트가 서버마다 다르다: Spring 8080, 파일 FastAPI 8002, AI FastAPI 8003. `application.yaml`의 주소와 uvicorn 실행 포트(`--port 8002`)가 맞아야 한다.
 - 내 코드에서 확인한 것
-    - `delete_file()`의 에러 메시지만 `"파일을 찾을 수 없다"`로 다른 곳(`"...없습니다."`)과 다르다. 사소하지만 맞춰 두면 좋다.
+    - `delete_file()`의 에러 메시지만 `"파일을 찾을 수 없습니다!!!"`로 다른 곳(`"...없습니다."`)과 다르다. 사소하지만 맞춰 두면 좋다.
     - `list_files`, `delete_file`에는 `tags=["files"]`가 없어서 `/docs`에서 다른 그룹(default)에 표시된다.
     - `delete_file()`은 `status_code=204`를 데코레이터에 이미 적었으므로 `return None`만 해도 된다. `Response(status_code=204)`를 직접 반환해도 동작은 같다.
     - `AiController`, `FastApiAiClient`에 아직 쓰이지 않는 import가 많다(`Valid`, `Pattern`, `PathVariable`, `MediaType` 등). AI 엔드포인트를 작성하면서 사용하게 될 것들이다.
